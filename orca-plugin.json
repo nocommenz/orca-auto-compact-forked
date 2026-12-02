@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "auto-compact",
   "name": "Auto Compact",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Automatically compacts idle CLI agent terminal sessions when live context usage crosses a configurable threshold (default 200k) across all Orca harnesses.",
   "author": {
     "name": "Alfonso Fortunato",
@@ -109,7 +109,7 @@
       {
         "key": "compactCommand",
         "title": "Compact Command",
-        "description": "Slash command sent to idle agent terminals. 'auto' sends /compress for Hermes, Gemini, and Qwen Code, and /compact for all other CLI harnesses.",
+        "description": "Slash command sent to idle agent terminals. 'auto' sends /compress for Hermes, Gemini, and Qwen Code, and /compact for all other CLI harnesses. Custom values must be a single-line slash command (e.g. '/compact keep summary'); anything else is ignored and 'auto' is used.",
         "type": "string",
         "default": "auto",
         "maxLength": 128
@@ -135,6 +135,14 @@
         "description": "Show a desktop notification whenever Auto Compact triggers a compaction.",
         "type": "boolean",
         "default": true
+      },
+      {
+        "key": "wslHome",
+        "title": "WSL User (Windows only)",
+        "description": "WSL user name whose home holds your agent transcripts (use 'root' if you run agents as root). Leave empty to scan /home/* only; /root is never scanned unless set here.",
+        "type": "string",
+        "default": "",
+        "maxLength": 32
       }
     ]
   },

@@ -8,6 +8,8 @@ export interface AutoCompactSettings {
   agents: string
   injectClaudeEnv: boolean
   notifyOnCompact: boolean
+  /** WSL user whose home holds agent transcripts (e.g. `alice` or `root`); empty scans /home/* only. */
+  wslHome: string
 }
 
 export interface TrackedSession {
@@ -59,7 +61,7 @@ declare module 'orca' {
     'autoCompact.checkNow': { output: { compacted: number; snapshot: Snapshot } }
     /** Manually send the compact command to one idle terminal session. */
     'autoCompact.compactSession': {
-      input: { terminalId: string; sessionId?: string }
+      input: { terminalId: string; sessionId: string }
       output: { sent: boolean; snapshot: Snapshot }
     }
     /** Clear the stored compaction history log. */

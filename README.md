@@ -47,16 +47,27 @@ Auto Compact works out of the box with all CLI coding harnesses supported by Orc
 | `thresholdTokens` | `200000` | Context token threshold (`20,000` – `2,000,000`). |
 | `deltaTokens` | `50000` | Additional context tokens required before re-compacting the same session if tokens did not drop below the prior compaction count. |
 | `cooldownSeconds` | `120` | Minimum seconds between automatic compactions for the same session. |
-| `compactCommand` | `auto` | Slash command to send. `auto` selects `/compress` for Hermes, Gemini, and Qwen Code, and `/compact` for all other CLI harnesses. Set a custom command (e.g. `/compact keep summary`) to override globally. |
+| `compactCommand` | `auto` | Slash command to send. `auto` selects `/compress` for Hermes, Gemini, and Qwen Code, and `/compact` for all other CLI harnesses. Set a custom command (e.g. `/compact keep summary`) to override globally. Custom values must be a **single-line slash command** (`/name` + optional arguments, ≤128 chars); anything else, such as `!` shell commands, plain prompts, or multi-line text, is ignored and `auto` is used. |
 | `agents` | `""` | Comma-separated allow-list of agent IDs (empty watches all CLI harnesses). |
 | `injectClaudeEnv` | `true` | Set `CLAUDE_CODE_AUTO_COMPACT_WINDOW` on Claude Code launches. |
 | `notifyOnCompact` | `true` | Show a desktop notification when an automatic compaction triggers. |
+| `wslHome` | `""` | Windows only: WSL user whose home holds agent transcripts (e.g. `alice`, or `root` if you run agents as root). Empty scans `/home/*` only; `/root` is never scanned unless set here. |
 
 ## Permissions & Privacy
 
 - **100% local, zero network access.** Auto Compact never opens network sockets or sends any data off your machine.
-- Transcript files and SQLite databases are opened **read-only** (JSONL files only tail-read the last 512 KB).
+- Transcript files and SQLite databases are opened **read-only** (JSONL files only tail-read the last 512 KB; whole-file JSON reads are skipped above 8 MB). Only token-usage numbers are extracted.
 - Requested Orca capabilities: `agent:read`, `history:read`, `terminal:send`, `storage:own`, `settings:own`, `notifications:show`.
+- **Why `trusted-worker`:** reading each harness's own transcript files requires Node `fs` (and `node:sqlite`). Orca capabilities do not restrict filesystem reads for trusted workers, so the exact paths read are listed in the harness table above. On Windows, WSL homes are limited to `/home/*` (or the single user set in `wslHome`).
+
+### Terminal safety
+
+Auto Compact types into agent terminals, so every send is guarded:
+
+- Right before typing, the plugin re-reads Orca's live agent and session lists and only sends when the terminal still belongs to the same session, the agent is idle (`waiting`/`done`), and the session process is still **running**. This means it never types into a shell prompt left behind by an exited agent.
+- Status events without a `sessionId` are ignored instead of guessed.
+- Only single-line slash commands are ever sent (see `compactCommand`).
+- Compaction is sent immediately when a turn finishes, before you are likely to start typing. If you leave unsent text in an idle agent's prompt and press **Check now**, that text will be submitted together with the compact command.
 
 ## Known Orca Limitations
 
@@ -71,6 +82,10 @@ orca plugin test . --json
 orca plugin check . --json
 orca plugin dev load . --approve --json
 ```
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
 
 ## License
 

@@ -5,6 +5,9 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 const TAIL_BYTES = 512 * 1024
+/** Whole-file reads (Gemini session JSON, Grok signals.json) are skipped above this size. */
+const MAX_WHOLE_FILE_BYTES = 8 * 1024 * 1024
+const SAFE_WSL_USER = /^[a-z_][a-z0-9_-]{0,31}$/i
 const pathCache = new Map<string, string | null>()
 const wslHomesCache = new Map<string, string[]>()
 
@@ -32,6 +35,16 @@ function readTail(filePath: string, maxBytes = TAIL_BYTES): string {
     return text
   } finally {
     closeSync(fd)
+  }
+}
+
+/** Reads a whole UTF-8 file, or returns null when it is missing or larger than the cap. */
+function readSmallFile(filePath: string, maxBytes = MAX_WHOLE_FILE_BYTES): string | null {
+  try {
+    if (statSync(filePath).size > maxBytes) return null
+    return readFileSync(filePath, 'utf8')
+  } catch {
+    return null
   }
 }
 
@@ -90,25 +103,41 @@ function cachedFind(
   return null
 }
 
-function resolveHomes(hostId?: string, explicitHome?: string): string[] {
+export interface ReaderOptions {
+  /** WSL user whose home to read (`root` maps to /root). Empty → every /home/* entry, never /root. */
+  wslUser?: string
+}
+
+/** Distro names as they appear in `\\wsl.localhost\<distro>`; rejects path separators and `..`. */
+const SAFE_DISTRO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+
+export function resolveHomes(hostId?: string, explicitHome?: string, opts: ReaderOptions = {}): string[] {
   if (explicitHome) return [explicitHome]
   const homes: string[] = [homedir()]
   if (process.platform === 'win32' && hostId && hostId.startsWith('wsl:')) {
     const distro = hostId.slice(4).trim()
-    if (distro) {
-      let wslHomes = wslHomesCache.get(distro)
+    if (distro && SAFE_DISTRO.test(distro) && !distro.includes('..')) {
+      const user = opts.wslUser && SAFE_WSL_USER.test(opts.wslUser) ? opts.wslUser : ''
+      const cacheKey = `${distro}|${user}`
+      let wslHomes = wslHomesCache.get(cacheKey)
       if (!wslHomes) {
         wslHomes = []
-        const homeBase = `\\\\wsl.localhost\\${distro}\\home`
-        try {
-          for (const entry of readdirSync(homeBase, { withFileTypes: true })) {
-            if (entry.isDirectory()) wslHomes.push(join(homeBase, entry.name))
+        const distroRoot = `\\\\wsl.localhost\\${distro}`
+        if (user) {
+          // Only the configured user's home is scanned.
+          wslHomes.push(user === 'root' ? join(distroRoot, 'root') : join(distroRoot, 'home', user))
+        } else {
+          const homeBase = join(distroRoot, 'home')
+          try {
+            for (const entry of readdirSync(homeBase, { withFileTypes: true })) {
+              if (entry.isDirectory()) wslHomes.push(join(homeBase, entry.name))
+            }
+          } catch {
+            // Distro stopped or unreachable.
           }
-        } catch {
-          // Distro stopped or unreachable.
         }
-        wslHomes.push(`\\\\wsl.localhost\\${distro}\\root`)
-        wslHomesCache.set(distro, wslHomes)
+        // Don't cache an empty result: the distro may simply not be running yet.
+        if (wslHomes.length > 0) wslHomesCache.set(cacheKey, wslHomes)
       }
       return [...wslHomes, ...homes]
     }
@@ -407,7 +436,9 @@ async function readHermesContext(sessionId: string, homes: readonly string[]): P
         .get(sessionId)
       const chars = num(charRow?.chars)
       if (chars > 0) {
-        const sysRow = db.prepare('SELECT LENGTH(COALESCE(system_prompt, "")) AS sc FROM sessions WHERE id = ?').get(sessionId)
+        const sysRow = db
+          .prepare("SELECT LENGTH(COALESCE(system_prompt, '')) AS sc FROM sessions WHERE id = ?")
+          .get(sessionId)
         const est = Math.round((chars + num(sysRow?.sc)) / 4)
         if (est > 0) return { contextTokens: est, estimated: true, source: 'hermes' }
       }
@@ -428,11 +459,12 @@ export async function readSessionContextTokens(
   agent: string,
   sessionId: string,
   hostId?: string,
-  explicitHome?: string
+  explicitHome?: string,
+  opts: ReaderOptions = {}
 ): Promise<ContextReading | null> {
   if (!sessionId) return null
   const kind = agent.toLowerCase()
-  const homes = resolveHomes(hostId, explicitHome)
+  const homes = resolveHomes(hostId, explicitHome, opts)
 
   try {
     if (kind === 'omp') {
@@ -496,13 +528,9 @@ export async function readSessionContextTokens(
         2
       )
       if (!dir) return null
-      try {
-        const parsed = parseGrokSignals(readFileSync(join(dir, 'signals.json'), 'utf8'))
-        if (parsed) return { ...parsed, source: 'grok' }
-      } catch {
-        return null
-      }
-      return null
+      const text = readSmallFile(join(dir, 'signals.json'))
+      const parsed = text !== null ? parseGrokSignals(text) : null
+      return parsed ? { ...parsed, source: 'grok' } : null
     }
 
     if (kind === 'hermes') {
@@ -517,7 +545,9 @@ export async function readSessionContextTokens(
         3
       )
       if (!file) return null
-      const tokens = parseGeminiSessionJson(readFileSync(file, 'utf8'))
+      const text = readSmallFile(file)
+      if (text === null) return null
+      const tokens = parseGeminiSessionJson(text)
       return tokens !== null ? { contextTokens: tokens, source: 'gemini' } : null
     }
 

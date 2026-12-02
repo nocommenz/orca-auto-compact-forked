@@ -16,6 +16,16 @@ const MAX_HISTORY = 20
 
 const COMPRESS_AGENTS = new Set(['hermes', 'gemini', 'qwen-code'])
 
+/**
+ * A custom compact command must be a single-line slash command: `/name` plus optional
+ * printable arguments. This blocks shell-mode prefixes (`!`), plain prompts, and embedded
+ * newlines/control characters that would submit extra lines to the agent or a shell.
+ */
+const SAFE_COMMAND = /^\/[a-z][a-z0-9-]{0,31}( [^\x00-\x1f\x7f]{1,95})?$/i
+
+/** WSL user names we accept for the `wslHome` setting (POSIX portable user name). */
+const SAFE_WSL_USER = /^[a-z_][a-z0-9_-]{0,31}$/i
+
 const DEFAULTS: AutoCompactSettings = {
   enabled: true,
   thresholdTokens: 200000,
@@ -24,7 +34,8 @@ const DEFAULTS: AutoCompactSettings = {
   compactCommand: 'auto',
   agents: '',
   injectClaudeEnv: true,
-  notifyOnCompact: true
+  notifyOnCompact: true,
+  wslHome: ''
 }
 
 interface SessionLedger {
@@ -60,20 +71,31 @@ interface ListedAgent {
 export type ContextReader = (
   agent: string,
   sessionId: string,
-  hostId?: string
+  hostId?: string,
+  opts?: { wslUser?: string }
 ) => Promise<ContextReading | null>
 
-let activeContextReader: ContextReader = (agent, sessionId, hostId) =>
-  readSessionContextTokens(agent, sessionId, hostId)
+const defaultContextReader: ContextReader = (agent, sessionId, hostId, opts) =>
+  readSessionContextTokens(agent, sessionId, hostId, undefined, opts)
+
+let activeContextReader: ContextReader = defaultContextReader
 
 export function setContextReader(reader: ContextReader | null): void {
-  activeContextReader =
-    reader ?? ((agent, sessionId, hostId) => readSessionContextTokens(agent, sessionId, hostId))
+  activeContextReader = reader ?? defaultContextReader
 }
 
+/** True when a custom compact command is a safe single-line slash command. */
+export function isSafeCompactCommand(command: string): boolean {
+  return SAFE_COMMAND.test(command)
+}
+
+/**
+ * Resolves the slash command to send. `auto` (or empty) picks the harness default.
+ * An unsafe custom value never reaches the terminal: it falls back to the harness default.
+ */
 export function resolveCompactCommand(agent: string, setting: string): string {
   const trimmed = setting.trim()
-  if (trimmed && trimmed.toLowerCase() !== 'auto') return trimmed
+  if (trimmed && trimmed.toLowerCase() !== 'auto' && isSafeCompactCommand(trimmed)) return trimmed
   return COMPRESS_AGENTS.has(agent.toLowerCase()) ? '/compress' : '/compact'
 }
 
@@ -90,16 +112,28 @@ function asStr(v: unknown, fallback: string): string {
   return typeof v === 'string' ? v : fallback
 }
 
+function parseCompactCommand(raw: unknown): string {
+  const value = asStr(raw, DEFAULTS.compactCommand).trim()
+  if (!value || value.toLowerCase() === 'auto') return DEFAULTS.compactCommand
+  return isSafeCompactCommand(value) ? value : DEFAULTS.compactCommand
+}
+
+function parseWslHome(raw: unknown): string {
+  const value = asStr(raw, DEFAULTS.wslHome).trim()
+  return SAFE_WSL_USER.test(value) ? value : ''
+}
+
 function parseSettings(raw: Record<string, unknown>): AutoCompactSettings {
   return {
     enabled: asBool(raw.enabled, DEFAULTS.enabled),
     thresholdTokens: asInt(raw.thresholdTokens, DEFAULTS.thresholdTokens, 20000, 2000000),
     deltaTokens: asInt(raw.deltaTokens, DEFAULTS.deltaTokens, 0, 1000000),
     cooldownSeconds: asInt(raw.cooldownSeconds, DEFAULTS.cooldownSeconds, 10, 3600),
-    compactCommand: asStr(raw.compactCommand, DEFAULTS.compactCommand).trim() || DEFAULTS.compactCommand,
+    compactCommand: parseCompactCommand(raw.compactCommand),
     agents: asStr(raw.agents, DEFAULTS.agents),
     injectClaudeEnv: asBool(raw.injectClaudeEnv, DEFAULTS.injectClaudeEnv),
-    notifyOnCompact: asBool(raw.notifyOnCompact, DEFAULTS.notifyOnCompact)
+    notifyOnCompact: asBool(raw.notifyOnCompact, DEFAULTS.notifyOnCompact),
+    wslHome: parseWslHome(raw.wslHome)
   }
 }
 
@@ -186,13 +220,69 @@ async function listAgentsSafe(orca: OrcaWorkerApi): Promise<ListedAgent[]> {
   }
 }
 
+/** Live agent + session pair that is safe to type a compact command into. */
+interface VerifiedTarget {
+  agent: ListedAgent
+  session: ListedSession
+}
+
+/**
+ * Re-reads Orca's live agent and session lists and confirms that `terminalId` is still the
+ * terminal of `sessionId`, that the agent is idle, and that the session process is still
+ * running (so we never type into a shell prompt left behind by an exited agent).
+ */
+export function findVerifiedTarget(
+  terminalId: string,
+  sessionId: string,
+  agents: readonly ListedAgent[],
+  sessions: readonly ListedSession[]
+): VerifiedTarget | null {
+  if (!terminalId || !sessionId) return null
+  const agent = agents.find((a) => a.terminalId === terminalId)
+  if (!agent || agent.sessionId !== sessionId || !isIdle(agent.state)) return null
+  const session = sessions.find((s) => s.sessionId === sessionId)
+  if (!session || !session.running) return null
+  if (session.agent.toLowerCase() === 'antigravity') return null
+  return { agent, session }
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   let cachedSettings: AutoCompactSettings = { ...DEFAULTS }
+  let lastRejectedCommand: string | null = null
   const inflight = new Set<string>()
+
+  // Serialize every read-modify-write of persisted state so concurrent compactions
+  // (status event + "Check now", or two sessions going idle together) never drop updates.
+  let stateQueue: Promise<unknown> = Promise.resolve()
+  function updateState<T>(fn: (state: PersistedState) => T | Promise<T>): Promise<T> {
+    const run = stateQueue.then(async () => {
+      const state = await readState(orca)
+      const out = await fn(state)
+      await writeState(orca, state)
+      return out
+    })
+    stateQueue = run.catch(() => {})
+    return run
+  }
+
+  function readerOpts(settings: AutoCompactSettings): { wslUser?: string } {
+    return settings.wslHome ? { wslUser: settings.wslHome } : {}
+  }
 
   async function loadSettings(): Promise<AutoCompactSettings> {
     const raw = await orca.settings.get()
     cachedSettings = parseSettings(raw)
+    const rawCommand = typeof raw.compactCommand === 'string' ? raw.compactCommand.trim() : ''
+    if (rawCommand && rawCommand.toLowerCase() !== 'auto' && !isSafeCompactCommand(rawCommand)) {
+      if (lastRejectedCommand !== rawCommand) {
+        lastRejectedCommand = rawCommand
+        orca.log(
+          'Ignoring unsafe compactCommand setting (must be a single-line slash command such as "/compact"); using auto.'
+        )
+      }
+    } else {
+      lastRejectedCommand = null
+    }
     return cachedSettings
   }
 
@@ -232,7 +322,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
 
     const readings = await Promise.all(
-      runningCli.map((s) => activeContextReader(s.agent, s.sessionId, s.hostId))
+      runningCli.map((s) => activeContextReader(s.agent, s.sessionId, s.hostId, readerOpts(settings)))
     )
 
     const tracked: TrackedSession[] = runningCli.map((s, idx) => {
@@ -275,17 +365,33 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function triggerCompact(args: {
     terminalId: string
     sessionId: string
-    agent: string
-    title: string
     tokens: number
     trigger: 'auto' | 'manual'
     settings: AutoCompactSettings
+    fallbackTitle?: string
+    workspaceId?: string
   }): Promise<boolean> {
-    const lockKey = args.sessionId || args.terminalId
-    if (inflight.has(lockKey)) return false
+    if (!args.terminalId || !args.sessionId) return false
+    const lockKey = args.sessionId
+    if (inflight.has(lockKey) || inflight.has(`t:${args.terminalId}`)) return false
     inflight.add(lockKey)
-    const command = resolveCompactCommand(args.agent, args.settings.compactCommand)
+    inflight.add(`t:${args.terminalId}`)
     try {
+      // Re-verify right before typing: the terminal must still belong to this session,
+      // the agent must still be idle, and the session process must still be running.
+      const [agents, sessions] = await Promise.all([
+        listAgentsSafe(orca),
+        listSessionsSafe(orca, args.workspaceId)
+      ])
+      const target = findVerifiedTarget(args.terminalId, args.sessionId, agents, sessions)
+      if (!target) {
+        orca.log(`Skipped compact for ${args.terminalId}: terminal is not an idle, running agent session.`)
+        return false
+      }
+      const agentId = target.session.agent
+      const title = target.session.title || target.agent.title || args.fallbackTitle || args.sessionId
+      const command = resolveCompactCommand(agentId, args.settings.compactCommand)
+
       let res: { accepted: boolean }
       try {
         res = await orca.host.call('terminal.sendText', {
@@ -302,41 +408,40 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!res.accepted) return false
 
       const now = Date.now()
-      const state = await readState(orca)
-      const prev = state.bySession[args.sessionId]
-      state.bySession[args.sessionId] = {
-        lastCompactedAt: now,
-        lastCompactedTokens: args.tokens,
-        count: (prev?.count ?? 0) + 1
-      }
-      const record: CompactionRecord = {
-        at: now,
-        sessionId: args.sessionId,
-        terminalId: args.terminalId,
-        agent: args.agent,
-        title: args.title,
-        tokens: args.tokens,
-        command,
-        trigger: args.trigger
-      }
-      state.history = [record, ...state.history].slice(0, MAX_HISTORY)
-      state.totalCompactions += 1
-      await writeState(orca, state)
+      await updateState((state) => {
+        const prev = state.bySession[args.sessionId]
+        state.bySession[args.sessionId] = {
+          lastCompactedAt: now,
+          lastCompactedTokens: args.tokens,
+          count: (prev?.count ?? 0) + 1
+        }
+        const record: CompactionRecord = {
+          at: now,
+          sessionId: args.sessionId,
+          terminalId: args.terminalId,
+          agent: agentId,
+          title,
+          tokens: args.tokens,
+          command,
+          trigger: args.trigger
+        }
+        state.history = [record, ...state.history].slice(0, MAX_HISTORY)
+        state.totalCompactions += 1
+      })
 
-      orca.log(
-        `Sent ${command} to ${args.terminalId} (${args.agent}, ${args.tokens} context tokens, ${args.trigger})`
-      )
+      orca.log(`Sent ${command} to ${args.terminalId} (${agentId}, ${args.tokens} context tokens, ${args.trigger})`)
       if (args.trigger === 'auto' && args.settings.notifyOnCompact) {
         void orca.host
           .call('notifications.show', {
             title: 'Auto Compact',
-            body: `Sent ${command} to ${args.agent} at ${formatK(args.tokens)} context tokens.`
+            body: `Sent ${command} to ${agentId} at ${formatK(args.tokens)} context tokens.`
           })
           .catch(() => {})
       }
       return true
     } finally {
       inflight.delete(lockKey)
+      inflight.delete(`t:${args.terminalId}`)
     }
   }
 
@@ -356,17 +461,16 @@ export default function activate(orca: OrcaWorkerApi): void {
       const s = sessionById.get(a.sessionId)
       if (!s || !s.running) continue
       if (!agentAllowed(s.agent, settings.agents)) continue
-      const reading = await activeContextReader(s.agent, s.sessionId, s.hostId)
+      const reading = await activeContextReader(s.agent, s.sessionId, s.hostId, readerOpts(settings))
       const contextTokens = reading?.contextTokens ?? null
       if (!shouldCompact(contextTokens, state.bySession[s.sessionId], settings, now)) continue
       const sent = await triggerCompact({
         terminalId: a.terminalId,
         sessionId: s.sessionId,
-        agent: s.agent,
-        title: s.title || a.title || s.sessionId,
         tokens: contextTokens ?? 0,
         trigger: 'auto',
-        settings
+        settings,
+        fallbackTitle: a.title ?? undefined
       })
       if (sent) compacted += 1
     }
@@ -381,18 +485,22 @@ export default function activate(orca: OrcaWorkerApi): void {
     const settings = await loadSettings()
     if (!settings.enabled) return
 
+    // Without a sessionId we cannot prove which agent owns the terminal, so do nothing
+    // rather than guessing (the old "only running session" fallback could type into the
+    // wrong terminal).
+    if (!payload.sessionId) return
+
     const sessions = await listSessionsSafe(orca, payload.workspaceId ?? undefined)
-    let matched: ListedSession | undefined
-    if (payload.sessionId) {
-      matched = sessions.find((s) => s.sessionId === payload.sessionId)
-    } else {
-      const running = sessions.filter((s) => s.running && s.agent.toLowerCase() !== 'antigravity')
-      if (running.length === 1) matched = running[0]
-    }
-    if (!matched) return
+    const matched = sessions.find((s) => s.sessionId === payload.sessionId)
+    if (!matched || !matched.running) return
     if (!agentAllowed(matched.agent, settings.agents)) return
 
-    const reading = await activeContextReader(matched.agent, matched.sessionId, matched.hostId)
+    const reading = await activeContextReader(
+      matched.agent,
+      matched.sessionId,
+      matched.hostId,
+      readerOpts(settings)
+    )
     const contextTokens = reading?.contextTokens ?? null
     const state = await readState(orca)
     if (!shouldCompact(contextTokens, state.bySession[matched.sessionId], settings, Date.now())) {
@@ -402,11 +510,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     const sent = await triggerCompact({
       terminalId: payload.terminalId,
       sessionId: matched.sessionId,
-      agent: matched.agent,
-      title: matched.title || payload.title || matched.sessionId,
       tokens: contextTokens ?? 0,
       trigger: 'auto',
-      settings
+      settings,
+      fallbackTitle: payload.title ?? undefined,
+      workspaceId: payload.workspaceId ?? undefined
     })
     if (sent) await broadcast()
   })
@@ -461,28 +569,36 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('autoCompact.compactSession', async ({ terminalId, sessionId }) => {
     const settings = await loadSettings()
-    const sessions = await listSessionsSafe(orca)
-    const matched = sessionId ? sessions.find((s) => s.sessionId === sessionId) : undefined
-    const reading = matched
-      ? await activeContextReader(matched.agent, matched.sessionId, matched.hostId)
-      : null
-    const sent = await triggerCompact({
-      terminalId,
-      sessionId: matched?.sessionId ?? sessionId ?? terminalId,
-      agent: matched?.agent ?? 'cli',
-      title: matched?.title ?? terminalId,
-      tokens: reading?.contextTokens ?? 0,
-      trigger: 'manual',
-      settings
-    })
+    let sent = false
+    // Manual compaction requires a known session; triggerCompact re-verifies that the
+    // terminal belongs to it and is idle before anything is typed.
+    if (typeof terminalId === 'string' && typeof sessionId === 'string' && terminalId && sessionId) {
+      const sessions = await listSessionsSafe(orca)
+      const matched = sessions.find((s) => s.sessionId === sessionId)
+      if (matched) {
+        const reading = await activeContextReader(
+          matched.agent,
+          matched.sessionId,
+          matched.hostId,
+          readerOpts(settings)
+        )
+        sent = await triggerCompact({
+          terminalId,
+          sessionId: matched.sessionId,
+          tokens: reading?.contextTokens ?? 0,
+          trigger: 'manual',
+          settings
+        })
+      }
+    }
     const snapshot = await broadcast()
     return { sent, snapshot }
   })
 
   orca.panels.handle('autoCompact.clearHistory', async () => {
-    const state = await readState(orca)
-    state.history = []
-    await writeState(orca, state)
+    await updateState((state) => {
+      state.history = []
+    })
     return broadcast()
   })
 
