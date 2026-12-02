@@ -12,7 +12,8 @@ function makeSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
       compactCommand: 'auto',
       agents: '',
       injectClaudeEnv: true,
-      notifyOnCompact: true
+      notifyOnCompact: true,
+      wslHome: ''
     },
     sessions: [
       {
