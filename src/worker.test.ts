@@ -6,8 +6,14 @@ import {
   parseGenericUsageTail,
   parseGrokSignals,
   parseOmpOrPiTail,
-  parseOpenCodeTokens
+  parseOpenCodeTokens,
+  claudeProjectRoots,
+  pickOpenCodeContext,
+  readSessionContextTokens
 } from './context_reader'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import * as main from './worker'
 
 const ALL_CAPS = [
@@ -16,7 +22,9 @@ const ALL_CAPS = [
   'terminal:send',
   'storage:own',
   'settings:own',
-  'notifications:show'
+  'notifications:show',
+  'workspace:read',
+  'workspace:write'
 ] as const
 
 function makeHost(opts: {
@@ -24,6 +32,7 @@ function makeHost(opts: {
   agents?: unknown[]
   settings?: Record<string, unknown>
   storage?: Record<string, unknown>
+  workspaces?: unknown[]
 } = {}) {
   return mockHost({
     capabilities: [...ALL_CAPS],
@@ -32,9 +41,12 @@ function makeHost(opts: {
     results: {
       'agent.listSessions': { sessions: opts.sessions ?? [], truncated: false },
       'agents.list': { agents: opts.agents ?? [] },
+      'workspace.list': { workspaces: opts.workspaces ?? [], truncated: false },
       'terminal.sendText': { accepted: true },
       'notifications.show': { delivered: true },
-      'statusBar.update': { ok: true }
+      'statusBar.update': { ok: true },
+      'terminal.focus': { focused: true },
+      'workspace.open': { opened: true }
     }
   })
 }
@@ -528,6 +540,214 @@ test('concurrent compactions do not lose history or ledger entries', async () =>
       snap.sessions.filter((s: { compactionCount: number }) => s.compactionCount === 1).length,
       3
     )
+    await worker.deactivate()
+  } finally {
+    main.setContextReader(null)
+  }
+})
+
+const BOT_WORKSPACE = {
+  id: 'folder:orcy',
+  kind: 'folder',
+  name: 'Orcy',
+  path: '/Users/me/.orca/bots/orcy',
+  branch: null,
+  hostId: null
+}
+
+function botChatEvent(sessionId: string, state = 'done') {
+  // Bot chats report status with no terminalId.
+  return { workspaceId: 'folder:orcy', paneKey: `pane-${sessionId}`, state, receivedAt: 2000, sessionId }
+}
+
+test('isBotPath and botWorkspaces only match Orca bot folders', () => {
+  assert.equal(main.isBotPath('/Users/me/.orca/bots/orcy'), true)
+  assert.equal(main.isBotPath('/Users/me/.orca/bots/orcy/'), true)
+  assert.equal(main.isBotPath('C:\\Users\\me\\.orca\\bots\\orcy'), true)
+  assert.equal(main.isBotPath('/Users/me/.orca/bots'), false)
+  assert.equal(main.isBotPath('/Users/me/.orca/bots/orcy/src'), false)
+  assert.equal(main.isBotPath('/Users/me/orca/workspaces/kepaom/x'), false)
+  const map = main.botWorkspaces([
+    { id: 'folder:orcy', kind: 'folder', name: 'Orcy', path: '/Users/me/.orca/bots/orcy' },
+    { id: 'wt-1', kind: 'worktree', name: 'main', path: '/Users/me/.orca/bots/fake' },
+    { id: 'folder:x', kind: 'folder', name: 'X', path: '/Users/me/code/x' }
+  ])
+  assert.deepEqual([...map.entries()], [['folder:orcy', 'Orcy']])
+})
+
+test('bot chat over threshold notifies once, never types, and is tagged + deduped in the snapshot', async () => {
+  main.setContextReader(async (agent) => ({ contextTokens: 231000, source: agent }))
+  try {
+    const host = makeHost({
+      workspaces: [BOT_WORKSPACE],
+      sessions: [
+        session('ses_orcy', 'opencode', { workspaceId: 'folder:orcy', title: 'Home' }),
+        session('ses_orcy', 'opencode2', { workspaceId: 'folder:orcy', title: 'Home' })
+      ],
+      agents: []
+    })
+    const worker = await mountWorker(main, { host })
+
+    await worker.emit('agent.status.changed', botChatEvent('ses_orcy'))
+    assert.equal(host.callsOf('terminal.sendText').length, 0)
+    const notes = host.callsOf('notifications.show') as { title: string; body: string }[]
+    assert.equal(notes.length, 1)
+    assert.equal(notes[0].title, 'Auto Compact · Orcy')
+    assert.ok(notes[0].body.includes('/compact'))
+
+    // Same size again: cooldown + delta guard holds the alert back.
+    await worker.emit('agent.status.changed', botChatEvent('ses_orcy'))
+    assert.equal(host.callsOf('notifications.show').length, 1)
+
+    // Busy bot chat: ignored.
+    await worker.emit('agent.status.changed', botChatEvent('ses_orcy', 'working'))
+    assert.equal(host.callsOf('notifications.show').length, 1)
+
+    const snap = await worker.request('autoCompact.snapshot')
+    assert.equal(snap.totalCompactions, 0)
+    assert.equal(snap.history[0].trigger, 'alert')
+    assert.equal(snap.history[0].bot, 'Orcy')
+    const rows = snap.sessions.filter((s: { sessionId: string }) => s.sessionId === 'ses_orcy')
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0].bot, 'Orcy')
+    assert.equal(rows[0].terminalId, null)
+    assert.ok(host.callsOf('agents.list').some((p) => (p as { workspaceId?: string } | undefined)?.workspaceId === 'folder:orcy'))
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+  } finally {
+    main.setContextReader(null)
+  }
+})
+
+test('bot alerts respect botAlerts=false, the threshold, and non-bot terminal-less events', async () => {
+  main.setContextReader(async (agent, id) => ({ contextTokens: id === 'ses_small' ? 90000 : 250000, source: agent }))
+  try {
+    const off = makeHost({
+      settings: { botAlerts: false },
+      workspaces: [BOT_WORKSPACE],
+      sessions: [session('ses_orcy', 'opencode', { workspaceId: 'folder:orcy' })]
+    })
+    const w1 = await mountWorker(main, { host: off })
+    await w1.emit('agent.status.changed', botChatEvent('ses_orcy'))
+    assert.equal(off.callsOf('notifications.show').length, 0)
+    await w1.deactivate()
+
+    const host = makeHost({
+      workspaces: [BOT_WORKSPACE],
+      sessions: [
+        session('ses_small', 'opencode', { workspaceId: 'folder:orcy' }),
+        session('ses_other', 'claude', { workspaceId: 'ws-1' })
+      ]
+    })
+    const w2 = await mountWorker(main, { host })
+    await w2.emit('agent.status.changed', botChatEvent('ses_small'))
+    // A terminal-less agent outside a bot folder is not a bot chat.
+    await w2.emit('agent.status.changed', {
+      workspaceId: 'ws-1',
+      paneKey: 'pane-x',
+      state: 'done',
+      receivedAt: 2000,
+      sessionId: 'ses_other'
+    })
+    assert.equal(host.callsOf('notifications.show').length, 0)
+    assert.equal(host.callsOf('terminal.sendText').length, 0)
+    await w2.deactivate()
+  } finally {
+    main.setContextReader(null)
+  }
+})
+
+test('parseClaudeConfigDirs keeps absolute and ~/ paths, drops relative, .. and control chars', () => {
+  assert.deepEqual(
+    main.parseClaudeConfigDirs(
+      '~/Library/Application Support/Parall/Claude (LD), /opt/claude ,relative/dir, /a/../b, /ok/..dots, C:\\Users\\me\\claude'
+    ),
+    ['~/Library/Application Support/Parall/Claude (LD)', '/opt/claude', '/ok/..dots', 'C:\\Users\\me\\claude']
+  )
+  assert.deepEqual(main.parseClaudeConfigDirs(''), [])
+})
+
+test('claudeProjectRoots adds configured dirs for the local host only', () => {
+  const local = claudeProjectRoots(['/home/me'], 'local', { claudeConfigDirs: ['/opt/Claude (LD)'] })
+  assert.ok(local.includes(join('/home/me', '.claude', 'projects')))
+  assert.ok(local.includes(join('/opt/Claude (LD)', 'projects')))
+  const remote = claudeProjectRoots(['/home/me'], 'wsl:Ubuntu', { claudeConfigDirs: ['/opt/Claude (LD)'] })
+  assert.equal(remote.includes(join('/opt/Claude (LD)', 'projects')), false)
+})
+
+test('reads a Claude transcript from an extra config dir (e.g. a Parall instance)', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'ac-claude-'))
+  try {
+    const configDir = join(base, 'Parall', 'Claude (LD)')
+    const projectDir = join(configDir, 'projects', '-Users-me-code-app')
+    mkdirSync(projectDir, { recursive: true })
+    const id = '395eabb4-0000-4000-8000-000000000000'
+    writeFileSync(
+      join(projectDir, `${id}.jsonl`),
+      JSON.stringify({
+        type: 'assistant',
+        message: { model: 'claude-opus-5-5', usage: { input_tokens: 1000, cache_read_input_tokens: 150000, output_tokens: 500 } }
+      }) + '\n'
+    )
+    const emptyHome = join(base, 'home')
+    mkdirSync(emptyHome)
+    assert.equal(await readSessionContextTokens('claude', id, 'local', emptyHome), null)
+    const reading = await readSessionContextTokens('claude', id, 'local', emptyHome, { claudeConfigDirs: [configDir] })
+    assert.equal(reading?.contextTokens, 151500)
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('OpenCode v2: a completed compaction newer than the last turn replaces the old context', () => {
+  const turn = (read: number) => ({
+    type: 'assistant',
+    data: JSON.stringify({ agent: 'build', tokens: { input: 120, output: 730, reasoning: 166, cache: { read, write: 0 } } })
+  })
+  const compaction = (status: string, summary = 'x'.repeat(8000)) => ({
+    type: 'compaction',
+    data: JSON.stringify({ status, reason: 'manual', summary, metadata: { keepID: 'msg_1' } })
+  })
+  // Before compaction: exact last-turn tokens.
+  assert.deepEqual(pickOpenCodeContext([turn(188992), turn(187392)]), { contextTokens: 189842, estimated: false })
+  // Right after /compact: estimated from the summary (8000 chars ≈ 2000 tokens).
+  assert.deepEqual(pickOpenCodeContext([compaction('completed'), turn(188992)]), { contextTokens: 2000, estimated: true })
+  // Compaction still running or failed: keep the last real turn.
+  assert.deepEqual(pickOpenCodeContext([compaction('running'), turn(188992)]), { contextTokens: 189842, estimated: false })
+  // Next turn after compaction: exact again.
+  assert.deepEqual(pickOpenCodeContext([turn(9000), compaction('completed'), turn(188992)]), { contextTokens: 9850, estimated: false })
+})
+
+test('openSession focuses a terminal session and opens the workspace of a bot chat', async () => {
+  main.setContextReader(async () => null)
+  try {
+    const host = makeHost({
+      workspaces: [BOT_WORKSPACE],
+      sessions: [
+        session('s-term', 'claude'),
+        session('ses_orcy', 'opencode', { workspaceId: 'folder:orcy' })
+      ],
+      agents: [liveAgent('t-term', 's-term', 'claude')]
+    })
+    const worker = await mountWorker(main, { host })
+    assert.deepEqual(await worker.request('autoCompact.openSession', { sessionId: 's-term' }), {
+      opened: true,
+      via: 'terminal'
+    })
+    assert.deepEqual(host.callsOf('terminal.focus')[0], { terminalId: 't-term' })
+
+    assert.deepEqual(await worker.request('autoCompact.openSession', { sessionId: 'ses_orcy' }), {
+      opened: true,
+      via: 'workspace'
+    })
+    assert.deepEqual(host.callsOf('workspace.open')[0], { workspaceId: 'folder:orcy' })
+
+    assert.deepEqual(await worker.request('autoCompact.openSession', { sessionId: 'nope' }), {
+      opened: false,
+      via: null,
+      error: 'session is no longer listed'
+    })
+    assert.deepEqual(worker.refusals, [])
     await worker.deactivate()
   } finally {
     main.setContextReader(null)

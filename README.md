@@ -37,6 +37,7 @@ Auto Compact works out of the box with all CLI coding harnesses supported by Orc
 - **Automatic idle compaction (`agent.status.changed`)** — Watches CLI agent terminals as they finish a turn (`waiting` or `done`). Once live context crosses `thresholdTokens`, sends the harness's compact slash command (`enter: true`).
 - **Anti-loop guard** — Enforces both a per-session cooldown (`cooldownSeconds`, default `120s`) and a re-compact delta (`deltaTokens`, default `50,000` tokens) so a session that remains above threshold isn't spammed repeatedly.
 - **Claude Code launch hook (`agent.launch.before`)** — Injects `CLAUDE_CODE_AUTO_COMPACT_WINDOW` set to your configured threshold when launching `claude` in an Orca terminal (without overwriting an explicit value).
+- **Orca bot chat alerts** — Detects bot chats (folder workspaces under `~/.orca/bots/<name>`) and reads their live context the same way. Bot chats have no terminal, so instead of typing it shows a notification asking you to run `/compact` in that bot's chat, and logs an `alert` entry. The cooldown and delta guard apply.
 - **Sidebar panel & status bar** — Toggle auto-compaction on/off, jump between `100k` / `200k` / `300k` presets, run an on-demand check, trigger one-click compaction on any idle terminal in the active workspace, and inspect recent compactions.
 
 ## Settings
@@ -51,13 +52,15 @@ Auto Compact works out of the box with all CLI coding harnesses supported by Orc
 | `agents` | `""` | Comma-separated allow-list of agent IDs (empty watches all CLI harnesses). |
 | `injectClaudeEnv` | `true` | Set `CLAUDE_CODE_AUTO_COMPACT_WINDOW` on Claude Code launches. |
 | `notifyOnCompact` | `true` | Show a desktop notification when an automatic compaction triggers. |
+| `botAlerts` | `true` | Notify when an idle Orca bot chat crosses `thresholdTokens` (bot chats cannot be typed into). |
+| `claudeConfigDirs` | `""` | Comma-separated extra Claude Code config dirs (what `CLAUDE_CONFIG_DIR` points to), e.g. `~/Library/Application Support/Parall/Claude (LD)`. `~/.claude`, `$CLAUDE_CONFIG_DIR` and Orca's Claude profiles are always searched. |
 | `wslHome` | `""` | Windows only: WSL user whose home holds agent transcripts (e.g. `alice`, or `root` if you run agents as root). Empty scans `/home/*` only; `/root` is never scanned unless set here. |
 
 ## Permissions & Privacy
 
 - **100% local, zero network access.** Auto Compact never opens network sockets or sends any data off your machine.
 - Transcript files and SQLite databases are opened **read-only** (JSONL files only tail-read the last 512 KB; whole-file JSON reads are skipped above 8 MB). Only token-usage numbers are extracted.
-- Requested Orca capabilities: `agent:read`, `history:read`, `terminal:send`, `storage:own`, `settings:own`, `notifications:show`.
+- Requested Orca capabilities: `agent:read`, `history:read`, `terminal:send`, `storage:own`, `settings:own`, `notifications:show`, `workspace:read` (to find bot folders), `workspace:write` (Open button: show a session's workspace or terminal).
 - **Why `trusted-worker`:** reading each harness's own transcript files requires Node `fs` (and `node:sqlite`). Orca capabilities do not restrict filesystem reads for trusted workers, so the exact paths read are listed in the harness table above. On Windows, WSL homes are limited to `/home/*` (or the single user set in `wslHome`).
 
 ### Terminal safety
@@ -72,7 +75,7 @@ Auto Compact types into agent terminals, so every send is guarded:
 ## Known Orca Limitations
 
 - **Active workspace scope:** Orca's `terminal:send` security policy only allows plugins to write to terminals inside the currently focused workspace (unless opened by the plugin). Idle sessions in background workspaces are safely skipped until focused.
-- **Native Orca Chat tabs (including Antigravity):** Plugins cannot inspect or send commands to native chat tabs. Use each agent's built-in compaction settings or run `/compact` in the chat UI.
+- **Native Orca Chat tabs and bot chats:** Plugins cannot send commands to native chat tabs, including Orca bot chats (they report status with no terminal). Auto Compact alerts you about bot chats over the threshold; run `/compact` in the chat yourself. Antigravity is not tracked.
 
 ## Development
 

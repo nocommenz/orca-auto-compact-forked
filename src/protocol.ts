@@ -10,6 +10,10 @@ export interface AutoCompactSettings {
   notifyOnCompact: boolean
   /** WSL user whose home holds agent transcripts (e.g. `alice` or `root`); empty scans /home/* only. */
   wslHome: string
+  /** Notify when an idle Orca bot chat crosses the threshold (bot chats have no terminal to type into). */
+  botAlerts: boolean
+  /** Extra Claude Code config dirs (comma-separated, absolute or `~/…`) whose `projects/` hold transcripts. */
+  claudeConfigDirs: string
 }
 
 export interface TrackedSession {
@@ -25,6 +29,10 @@ export interface TrackedSession {
   /** Resolved slash command sent for this harness (e.g. `/compact` or `/compress`). */
   compactCommand: string
   terminalId: string | null
+  /** Orca workspace the session belongs to (`workspace.list` id), when known. */
+  workspaceId: string | null
+  /** Orca bot name when the session runs in a bot folder (`~/.orca/bots/<name>`), else null. */
+  bot: string | null
   state: 'working' | 'blocked' | 'waiting' | 'done' | 'unknown'
   compactionCount: number
   lastCompactedAt: number | null
@@ -39,7 +47,10 @@ export interface CompactionRecord {
   title: string
   tokens: number
   command: string
-  trigger: 'auto' | 'manual'
+  /** `alert`: a bot chat crossed the threshold and the person was notified (nothing was typed). */
+  trigger: 'auto' | 'manual' | 'alert'
+  /** Bot name for `alert` records. */
+  bot?: string
 }
 
 export interface Snapshot {
@@ -64,6 +75,16 @@ declare module 'orca' {
       input: { terminalId: string; sessionId: string }
       output: { sent: boolean; snapshot: Snapshot }
     }
+    /**
+     * Brings a session into view: focuses its terminal pane, or opens its workspace (bot folder or
+     * worktree) when it has no terminal.
+     */
+    'autoCompact.openSession': {
+      input: { sessionId: string }
+      output: { opened: boolean; via: 'terminal' | 'workspace' | null; error?: string }
+    }
+    /** Turn bot chat threshold alerts on or off. */
+    'autoCompact.setBotAlerts': { input: { enabled: boolean }; output: Snapshot }
     /** Clear the stored compaction history log. */
     'autoCompact.clearHistory': { output: Snapshot }
   }

@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "auto-compact",
   "name": "Auto Compact",
-  "version": "0.2.0",
-  "description": "Automatically compacts idle CLI agent terminal sessions when live context usage crosses a configurable threshold (default 200k) across all Orca harnesses.",
+  "version": "0.3.0",
+  "description": "Automatically compacts idle CLI agent terminal sessions when live context usage crosses a configurable threshold (default 200k) across all Orca harnesses, and alerts you when an Orca bot chat crosses it.",
   "author": {
     "name": "Alfonso Fortunato",
     "url": "https://github.com/devopsfortunato"
@@ -117,7 +117,7 @@
       {
         "key": "agents",
         "title": "Watched Agents",
-        "description": "Comma-separated agent IDs to auto-compact (leave empty to watch all CLI harnesses; Orca Chat tabs are excluded).",
+        "description": "Comma-separated agent IDs to auto-compact (leave empty to watch all CLI harnesses and bot chats; Antigravity is excluded).",
         "type": "string",
         "default": "",
         "maxLength": 256
@@ -135,6 +135,21 @@
         "description": "Show a desktop notification whenever Auto Compact triggers a compaction.",
         "type": "boolean",
         "default": true
+      },
+      {
+        "key": "botAlerts",
+        "title": "Alert on Bot Chats",
+        "description": "Orca bot chats have no terminal, so Auto Compact cannot type into them. Show a notification when an idle bot chat (~/.orca/bots) crosses the token threshold so you can run /compact in its chat.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "claudeConfigDirs",
+        "title": "Extra Claude Config Dirs",
+        "description": "Comma-separated Claude Code config dirs (what CLAUDE_CONFIG_DIR points to), e.g. '~/Library/Application Support/Parall/Claude (LD)'. Their projects/ folders are searched for transcripts. ~/.claude, $CLAUDE_CONFIG_DIR and Orca's Claude profiles are always searched.",
+        "type": "string",
+        "default": "",
+        "maxLength": 1024
       },
       {
         "key": "wslHome",
@@ -164,6 +179,12 @@
     },
     {
       "kind": "notifications:show"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
     }
   ]
 }

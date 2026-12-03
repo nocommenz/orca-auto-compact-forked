@@ -1,2 +1,9 @@
 node_modules/
 .orca/
+spikes/bot-probe/events.jsonl
+spikes/bot-probe/.orca/
+spikes/diag-output.txt
+spikes/diag-output2.txt
+spikes/diag-output3.txt
+spikes/diag-output4.txt
+spikes/diag-output5.txt
