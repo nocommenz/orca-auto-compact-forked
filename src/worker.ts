@@ -2,6 +2,8 @@
 // tokens from local & WSL transcripts across all supported Orca harnesses, sends each
 // harness's compact command (`/compact` or `/compress`) to idle terminals past the
 // threshold, and sets Claude Code's auto-compact window env var on launch.
+// Orca bot chats (folder workspaces under ~/.orca/bots) have no terminal, so for those it
+// reads the same live context and notifies the person instead of typing.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { readSessionContextTokens, type ContextReading } from './context_reader'
 import type {
@@ -16,12 +18,18 @@ const MAX_HISTORY = 20
 
 const COMPRESS_AGENTS = new Set(['hermes', 'gemini', 'qwen-code'])
 
+/** How long the bot workspace map is reused before `workspace.list` is called again. */
+const BOT_MAP_TTL_MS = 60_000
+
 /**
  * A custom compact command must be a single-line slash command: `/name` plus optional
  * printable arguments. This blocks shell-mode prefixes (`!`), plain prompts, and embedded
  * newlines/control characters that would submit extra lines to the agent or a shell.
  */
 const SAFE_COMMAND = /^\/[a-z][a-z0-9-]{0,31}( [^\x00-\x1f\x7f]{1,95})?$/i
+
+/** At most this many extra Claude config dirs are searched. */
+const MAX_CLAUDE_DIRS = 8
 
 /** WSL user names we accept for the `wslHome` setting (POSIX portable user name). */
 const SAFE_WSL_USER = /^[a-z_][a-z0-9_-]{0,31}$/i
@@ -35,7 +43,9 @@ const DEFAULTS: AutoCompactSettings = {
   agents: '',
   injectClaudeEnv: true,
   notifyOnCompact: true,
-  wslHome: ''
+  wslHome: '',
+  botAlerts: true,
+  claudeConfigDirs: ''
 }
 
 interface SessionLedger {
@@ -72,7 +82,7 @@ export type ContextReader = (
   agent: string,
   sessionId: string,
   hostId?: string,
-  opts?: { wslUser?: string }
+  opts?: { wslUser?: string; claudeConfigDirs?: string[] }
 ) => Promise<ContextReading | null>
 
 const defaultContextReader: ContextReader = (agent, sessionId, hostId, opts) =>
@@ -118,6 +128,20 @@ function parseCompactCommand(raw: unknown): string {
   return isSafeCompactCommand(value) ? value : DEFAULTS.compactCommand
 }
 
+/**
+ * Splits the `claudeConfigDirs` setting. Keeps absolute (`/…`, `C:\\…`) or `~/…` paths without
+ * `..` segments or control characters; anything else is dropped.
+ */
+export function parseClaudeConfigDirs(raw: string): string[] {
+  return raw
+    .split(',')
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0 && p.length <= 256)
+    .filter((p) => /^(~\/|\/|[A-Za-z]:[\\/])/.test(p))
+    .filter((p) => !/(^|[\\/])\.\.([\\/]|$)/.test(p) && !/[\x00-\x1f\x7f]/.test(p))
+    .slice(0, MAX_CLAUDE_DIRS)
+}
+
 function parseWslHome(raw: unknown): string {
   const value = asStr(raw, DEFAULTS.wslHome).trim()
   return SAFE_WSL_USER.test(value) ? value : ''
@@ -133,7 +157,9 @@ function parseSettings(raw: Record<string, unknown>): AutoCompactSettings {
     agents: asStr(raw.agents, DEFAULTS.agents),
     injectClaudeEnv: asBool(raw.injectClaudeEnv, DEFAULTS.injectClaudeEnv),
     notifyOnCompact: asBool(raw.notifyOnCompact, DEFAULTS.notifyOnCompact),
-    wslHome: parseWslHome(raw.wslHome)
+    wslHome: parseWslHome(raw.wslHome),
+    botAlerts: asBool(raw.botAlerts, DEFAULTS.botAlerts),
+    claudeConfigDirs: asStr(raw.claudeConfigDirs, DEFAULTS.claudeConfigDirs)
   }
 }
 
@@ -154,6 +180,42 @@ function agentAllowed(agent: string, allowList: string): boolean {
     .filter(Boolean)
   if (entries.length === 0) return true
   return entries.includes(kind)
+}
+
+/** True for an Orca bot folder: `<home>/.orca/bots/<name>` (POSIX or Windows separators). */
+export function isBotPath(path: string): boolean {
+  return /[\\/]\.orca[\\/]bots[\\/][^\\/]+[\\/]?$/.test(path)
+}
+
+interface ListedWorkspace {
+  id: string
+  kind: 'worktree' | 'folder'
+  name: string
+  path: string
+}
+
+/** Maps bot folder workspace ids to bot names. */
+export function botWorkspaces(workspaces: readonly ListedWorkspace[]): Map<string, string> {
+  const map = new Map<string, string>()
+  for (const w of workspaces) {
+    if (w.kind === 'folder' && isBotPath(w.path)) map.set(w.id, w.name)
+  }
+  return map
+}
+
+/**
+ * Orca can list the same session twice (e.g. `opencode` and `opencode2` history sources).
+ * Keeps the first row per sessionId.
+ */
+export function dedupeSessions<T extends { sessionId: string }>(sessions: readonly T[]): T[] {
+  const seen = new Set<string>()
+  const out: T[] = []
+  for (const s of sessions) {
+    if (seen.has(s.sessionId)) continue
+    seen.add(s.sessionId)
+    out.push(s)
+  }
+  return out
 }
 
 function isIdle(state: string): boolean {
@@ -210,12 +272,29 @@ async function listSessionsSafe(
   }
 }
 
-async function listAgentsSafe(orca: OrcaWorkerApi): Promise<ListedAgent[]> {
+async function listAgentsSafe(orca: OrcaWorkerApi, workspaceId?: string): Promise<ListedAgent[]> {
   try {
-    const res = await orca.host.call('agents.list')
+    const res = await orca.host.call('agents.list', workspaceId ? { workspaceId } : undefined)
     return Array.isArray(res.agents) ? res.agents : []
   } catch (err) {
     orca.log(`agents.list failed: ${err instanceof Error ? err.message : String(err)}`)
+    return []
+  }
+}
+
+/** `code: message` for a host call rejection. */
+function hostErrorText(err: unknown): string {
+  const code = err && typeof err === 'object' && 'code' in err ? String((err as { code: unknown }).code) : ''
+  const message = err instanceof Error ? err.message : String(err)
+  return code && !message.startsWith(code) ? `${code}: ${message}` : message
+}
+
+async function listWorkspacesSafe(orca: OrcaWorkerApi): Promise<ListedWorkspace[]> {
+  try {
+    const res = await orca.host.call('workspace.list')
+    return Array.isArray(res.workspaces) ? res.workspaces : []
+  } catch (err) {
+    orca.log(`workspace.list failed: ${err instanceof Error ? err.message : String(err)}`)
     return []
   }
 }
@@ -250,6 +329,15 @@ export default function activate(orca: OrcaWorkerApi): void {
   let cachedSettings: AutoCompactSettings = { ...DEFAULTS }
   let lastRejectedCommand: string | null = null
   const inflight = new Set<string>()
+  let botMapCache: { at: number; map: Map<string, string> } | null = null
+
+  async function getBotMap(force = false): Promise<Map<string, string>> {
+    const now = Date.now()
+    if (!force && botMapCache && now - botMapCache.at < BOT_MAP_TTL_MS) return botMapCache.map
+    const map = botWorkspaces(await listWorkspacesSafe(orca))
+    botMapCache = { at: now, map }
+    return map
+  }
 
   // Serialize every read-modify-write of persisted state so concurrent compactions
   // (status event + "Check now", or two sessions going idle together) never drop updates.
@@ -265,8 +353,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     return run
   }
 
-  function readerOpts(settings: AutoCompactSettings): { wslUser?: string } {
-    return settings.wslHome ? { wslUser: settings.wslHome } : {}
+  function readerOpts(settings: AutoCompactSettings): { wslUser?: string; claudeConfigDirs?: string[] } {
+    const dirs = parseClaudeConfigDirs(settings.claudeConfigDirs)
+    return {
+      ...(settings.wslHome ? { wslUser: settings.wslHome } : {}),
+      ...(dirs.length ? { claudeConfigDirs: dirs } : {})
+    }
   }
 
   async function loadSettings(): Promise<AutoCompactSettings> {
@@ -302,15 +394,22 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   async function buildSnapshot(): Promise<Snapshot> {
-    const [settings, state, sessions, agents] = await Promise.all([
+    const [settings, state, rawSessions, agents, botMap] = await Promise.all([
       loadSettings(),
       readState(orca),
       listSessionsSafe(orca),
-      listAgentsSafe(orca)
+      listAgentsSafe(orca),
+      getBotMap()
     ])
+    const sessions = dedupeSessions(rawSessions)
+
+    // agents.list without a workspaceId covers only the focused workspace; bot chats live in
+    // their own folder workspaces, so ask each bot workspace that has a listed session.
+    const botIds = [...new Set(sessions.map((s) => s.workspaceId).filter((id): id is string => !!id && botMap.has(id)))]
+    const botAgents = (await Promise.all(botIds.map((id) => listAgentsSafe(orca, id)))).flat()
 
     const agentBySession = new Map<string, ListedAgent>()
-    for (const a of agents) {
+    for (const a of [...agents, ...botAgents]) {
       if (a.sessionId) agentBySession.set(a.sessionId, a)
     }
 
@@ -339,6 +438,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         estimated: Boolean(reading?.estimated),
         compactCommand: resolveCompactCommand(s.agent, settings.compactCommand),
         terminalId: live?.terminalId ?? null,
+        workspaceId: s.workspaceId ?? null,
+        bot: (s.workspaceId && botMap.get(s.workspaceId)) || null,
         state: live?.state ?? 'unknown',
         compactionCount: ledger?.count ?? 0,
         lastCompactedAt: ledger?.lastCompactedAt ?? null,
@@ -479,9 +580,74 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { compacted, snapshot }
   }
 
-  // React to CLI agents finishing a turn in a terminal pane.
+  /**
+   * A bot chat finished a turn. It has no terminal, so nothing can be typed: when its live
+   * context is over the threshold, notify the person once (same cooldown + delta guard as
+   * compaction, kept in a separate `alert:` ledger) and log it in history.
+   */
+  async function handleBotIdle(payload: { workspaceId: string; sessionId: string }): Promise<boolean> {
+    const settings = await loadSettings()
+    if (!settings.enabled || !settings.botAlerts) return false
+    const botName = (await getBotMap()).get(payload.workspaceId)
+    if (!botName) return false
+
+    const sessions = await listSessionsSafe(orca, payload.workspaceId)
+    const matched = sessions.find((s) => s.sessionId === payload.sessionId)
+    if (!matched || !matched.running) return false
+    if (!agentAllowed(matched.agent, settings.agents)) return false
+
+    const reading = await activeContextReader(matched.agent, matched.sessionId, matched.hostId, readerOpts(settings))
+    const contextTokens = reading?.contextTokens ?? null
+    const ledgerKey = `alert:${matched.sessionId}`
+    const now = Date.now()
+
+    const alerted = await updateState((state) => {
+      if (!shouldCompact(contextTokens, state.bySession[ledgerKey], settings, now)) return false
+      const prev = state.bySession[ledgerKey]
+      state.bySession[ledgerKey] = {
+        lastCompactedAt: now,
+        lastCompactedTokens: contextTokens ?? 0,
+        count: (prev?.count ?? 0) + 1
+      }
+      state.history = [
+        {
+          at: now,
+          sessionId: matched.sessionId,
+          terminalId: '',
+          agent: matched.agent,
+          title: matched.title || matched.sessionId,
+          tokens: contextTokens ?? 0,
+          command: resolveCompactCommand(matched.agent, settings.compactCommand),
+          trigger: 'alert' as const,
+          bot: botName
+        },
+        ...state.history
+      ].slice(0, MAX_HISTORY)
+      return true
+    })
+    if (!alerted) return false
+
+    const command = resolveCompactCommand(matched.agent, settings.compactCommand)
+    orca.log(`Bot ${botName} chat ${matched.sessionId} at ${contextTokens} context tokens; notified (no terminal).`)
+    void orca.host
+      .call('notifications.show', {
+        title: `Auto Compact · ${botName}`,
+        body: `${botName}'s chat is at ${formatK(contextTokens ?? 0)} context tokens (limit ${formatK(settings.thresholdTokens)}). Type ${command} in its chat to compact it.`
+      })
+      .catch(() => {})
+    return true
+  }
+
+  // React to CLI agents finishing a turn in a terminal pane, and to bot chats (no terminal).
   orca.events.on('agent.status.changed', async (payload) => {
-    if (!payload.terminalId || !isIdle(payload.state)) return
+    if (!isIdle(payload.state)) return
+    if (!payload.terminalId) {
+      if (payload.workspaceId && payload.sessionId) {
+        const alerted = await handleBotIdle({ workspaceId: payload.workspaceId, sessionId: payload.sessionId })
+        if (alerted) await broadcast()
+      }
+      return
+    }
     const settings = await loadSettings()
     if (!settings.enabled) return
 
@@ -593,6 +759,50 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const snapshot = await broadcast()
     return { sent, snapshot }
+  })
+
+  orca.panels.handle('autoCompact.openSession', async ({ sessionId }) => {
+    if (typeof sessionId !== 'string' || !sessionId) return { opened: false, via: null }
+    const sessions = dedupeSessions(await listSessionsSafe(orca))
+    const session = sessions.find((s) => s.sessionId === sessionId)
+    if (!session) return { opened: false, via: null, error: 'session is no longer listed' }
+    let error: string | undefined
+
+    // A terminal pane: find it across every workspace, then focus it.
+    const scopes = session.workspaceId ? [session.workspaceId, undefined] : [undefined]
+    for (const scope of scopes) {
+      const live = (await listAgentsSafe(orca, scope)).find((a) => a.sessionId === sessionId && a.terminalId)
+      if (live?.terminalId) {
+        try {
+          const res = await orca.host.call('terminal.focus', { terminalId: live.terminalId })
+          if (res.focused) return { opened: true, via: 'terminal' as const }
+        } catch (err) {
+          error = `terminal.focus: ${hostErrorText(err)}`
+          orca.log(error)
+        }
+        break
+      }
+    }
+
+    // No terminal (bot chat) or focus refused: show its workspace.
+    if (session.workspaceId) {
+      try {
+        await orca.host.call('workspace.open', { workspaceId: session.workspaceId })
+        return { opened: true, via: 'workspace' as const }
+      } catch (err) {
+        const msg = `workspace.open: ${hostErrorText(err)}`
+        error = error ? `${error}; ${msg}` : msg
+        orca.log(error)
+      }
+    } else {
+      error = error ?? 'session has no workspace'
+    }
+    return { opened: false, via: null, ...(error ? { error } : {}) }
+  })
+
+  orca.panels.handle('autoCompact.setBotAlerts', async ({ enabled }) => {
+    await orca.settings.set('botAlerts', enabled)
+    return broadcast()
   })
 
   orca.panels.handle('autoCompact.clearHistory', async () => {

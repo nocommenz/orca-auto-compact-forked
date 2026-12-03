@@ -37,8 +37,11 @@ function formatTokens(tokens: number): string {
   return `${Math.round(tokens / 1000)}k`
 }
 
+/** Harnesses whose session store has no readable token counts (Cursor encrypts its ACP store). */
+const NO_CONTEXT_SOURCE = new Set(['cursor'])
+
 function formatContext(s: TrackedSession): string {
-  if (s.contextTokens === null) return '—'
+  if (s.contextTokens === null) return NO_CONTEXT_SOURCE.has(s.agent.toLowerCase()) ? 'n/a' : '—'
   const prefix = s.estimated ? '~' : ''
   const main = `${prefix}${formatTokens(s.contextTokens)}`
   return s.contextWindow ? `${main} / ${formatTokens(s.contextWindow)}` : main
@@ -71,6 +74,17 @@ async function setThreshold(thresholdTokens: number): Promise<void> {
     const snap = await plugin.request('autoCompact.setThreshold', { thresholdTokens })
     set(snapshotAtom, snap)
     set(statusNoteAtom, `Threshold set to ${formatTokens(thresholdTokens)} context tokens.`)
+  } finally {
+    set(busyAtom, false)
+  }
+}
+
+async function setBotAlerts(enabled: boolean): Promise<void> {
+  set(busyAtom, true)
+  try {
+    const snap = await plugin.request('autoCompact.setBotAlerts', { enabled })
+    set(snapshotAtom, snap)
+    set(statusNoteAtom, enabled ? 'Bot chat alerts on.' : 'Bot chat alerts off.')
   } finally {
     set(busyAtom, false)
   }
@@ -109,6 +123,15 @@ async function compactOne(session: TrackedSession): Promise<void> {
     )
   } finally {
     set(busyAtom, false)
+  }
+}
+
+async function openSession(session: TrackedSession): Promise<void> {
+  try {
+    const res = await plugin.request('autoCompact.openSession', { sessionId: session.sessionId })
+    if (!res.opened) set(statusNoteAtom, `Could not open ${session.title}${res.error ? ` (${res.error})` : '.'}`)
+  } catch (err) {
+    set(statusNoteAtom, `Could not open ${session.title}: ${err instanceof Error ? err.message : String(err)}`)
   }
 }
 
@@ -181,6 +204,12 @@ export default function Panel() {
             disabled={busy}
             onChange={(checked) => void toggleEnabled(checked)}
           />
+          <Switch
+            label="Alert when a bot chat crosses the limit"
+            checked={settings.botAlerts}
+            disabled={busy || !settings.enabled}
+            onChange={(checked) => void setBotAlerts(checked)}
+          />
           <Row gap="xs" wrap>
             {PRESETS.map((tokens) => (
               <Button
@@ -217,15 +246,15 @@ export default function Panel() {
         </Callout>
       ) : null}
 
-      <Card title="Running CLI sessions">
+      <Card title="Running sessions">
         {sessions.length === 0 ? (
           <EmptyState
-            title="No running CLI sessions"
-            description="Open Claude, Codex, OpenCode, OMP, Pi, Grok, Hermes, Gemini, Droid, or Kimi in an Orca terminal to track live context."
+            title="No running sessions"
+            description="Open Claude, Codex, OpenCode, OMP, Pi, Grok, Hermes, Gemini, Droid, or Kimi in an Orca terminal, or chat with an Orca bot, to track live context."
             icon="terminal"
           />
         ) : (
-          <List label="Running CLI sessions">
+          <List label="Running sessions">
             {sessions.map((s) => {
               const idle = s.state === 'waiting' || s.state === 'done'
               const canCompact = Boolean(s.terminalId) && idle && !busy
@@ -233,12 +262,21 @@ export default function Panel() {
               return (
                 <ListItem
                   key={s.sessionId}
-                  title={s.title}
-                  description={`${s.agent} · ${tokLabel} context · ${s.state}`}
-                  icon="terminal"
+                  title={s.bot ? `${s.bot} · ${s.title}` : s.title}
+                  description={
+                    s.bot && !s.terminalId && s.overThreshold
+                      ? `${s.agent} bot chat · ${s.state} · type ${s.compactCommand} in its chat`
+                      : `${s.agent}${s.bot ? ' bot chat' : ''} · ${tokLabel} context · ${s.state}`
+                  }
+                  icon={s.bot ? 'bot' : 'terminal'}
                 >
                   <Row gap="xs" align="center">
                     <Badge tone={s.overThreshold ? 'warning' : 'neutral'}>{tokLabel}</Badge>
+                    {s.terminalId || s.workspaceId ? (
+                      <Button size="xs" variant="ghost" icon="open-external" onPress={() => void openSession(s)}>
+                        Open
+                      </Button>
+                    ) : null}
                     {s.terminalId ? (
                       <Button
                         size="xs"
@@ -270,9 +308,13 @@ export default function Panel() {
               {history.slice(0, 8).map((rec) => (
                 <ListItem
                   key={`${rec.sessionId}-${rec.at}`}
-                  title={rec.title}
-                  description={`${rec.agent} · ${formatTokens(rec.tokens)} · ${rec.command || '/compact'} (${rec.trigger})`}
-                  icon="check"
+                  title={rec.bot ? `${rec.bot} · ${rec.title}` : rec.title}
+                  description={
+                    rec.trigger === 'alert'
+                      ? `${rec.agent} · ${formatTokens(rec.tokens)} · notified to type ${rec.command}`
+                      : `${rec.agent} · ${formatTokens(rec.tokens)} · ${rec.command || '/compact'} (${rec.trigger})`
+                  }
+                  icon={rec.trigger === 'alert' ? 'bell' : 'check'}
                 >
                   <Text muted size="xs">
                     <RelativeTime at={rec.at} />
@@ -291,7 +333,8 @@ export default function Panel() {
 
       <Text muted size="xs">
         Auto command sends /compact (or /compress for Hermes, Gemini, and Qwen Code) to idle active-workspace terminals,
-        and sets CLAUDE_CODE_AUTO_COMPACT_WINDOW on Claude launches.
+        and sets CLAUDE_CODE_AUTO_COMPACT_WINDOW on Claude launches. Bot chats have no terminal, so they get a
+        notification instead.
       </Text>
     </Stack>
   )

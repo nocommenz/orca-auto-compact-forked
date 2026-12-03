@@ -4,7 +4,8 @@ import { defineCheck } from 'orca/testing'
 const BASE_RESULTS = {
   'statusBar.update': { ok: true },
   'terminal.sendText': { accepted: true },
-  'notifications.show': { delivered: true }
+  'notifications.show': { delivered: true },
+  'workspace.list': { workspaces: [], truncated: false }
 }
 
 export default defineCheck({
@@ -122,6 +123,76 @@ export default defineCheck({
           }
         ]
       }
+    }
+  },
+  bots: {
+    settings: { enabled: true, thresholdTokens: 200000, botAlerts: true },
+    storage: {
+      autoCompactState: {
+        bySession: {},
+        history: [
+          {
+            at: 1764350000000,
+            sessionId: 'ses_orcy',
+            terminalId: '',
+            agent: 'opencode',
+            title: 'Home',
+            tokens: 231000,
+            command: '/compact',
+            trigger: 'alert',
+            bot: 'Orcy'
+          }
+        ],
+        totalCompactions: 0
+      }
+    },
+    results: {
+      ...BASE_RESULTS,
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'folder:orcy',
+            kind: 'folder',
+            name: 'Orcy',
+            path: '/Users/me/.orca/bots/orcy',
+            branch: null,
+            hostId: null
+          }
+        ],
+        truncated: false
+      },
+      'agent.listSessions': {
+        sessions: [
+          {
+            sessionId: 'ses_orcy',
+            agent: 'opencode',
+            title: 'Home',
+            workspaceId: 'folder:orcy',
+            hostId: 'local',
+            branch: null,
+            createdAt: 1764340000000,
+            updatedAt: 1764350100000,
+            messageCount: 31,
+            totalTokens: 409052,
+            running: true
+          },
+          {
+            sessionId: 'ses_orcy',
+            agent: 'opencode2',
+            title: 'Home',
+            workspaceId: 'folder:orcy',
+            hostId: 'local',
+            branch: null,
+            createdAt: 1764340000000,
+            updatedAt: 1764350100000,
+            messageCount: 37,
+            totalTokens: 409052,
+            running: true
+          }
+        ],
+        truncated: false
+      },
+      'agents.list': { agents: [] }
     }
   },
   paused: {

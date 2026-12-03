@@ -106,6 +106,58 @@ function cachedFind(
 export interface ReaderOptions {
   /** WSL user whose home to read (`root` maps to /root). Empty → every /home/* entry, never /root. */
   wslUser?: string
+  /**
+   * Extra Claude Code config dirs (what `CLAUDE_CONFIG_DIR` points to, e.g. a Parall instance's
+   * `~/Library/Application Support/Parall/Claude (LD)`). Their `projects/` folders are searched too.
+   */
+  claudeConfigDirs?: readonly string[]
+}
+
+function expandHome(p: string): string {
+  return p === '~' || p.startsWith('~/') ? join(homedir(), p.slice(1)) : p
+}
+
+/** Orca's own Claude account profiles: `<appData>/Orca/claude-profiles/<id>/home` is a config dir. */
+function orcaClaudeProfileDirs(home: string): string[] {
+  const bases = [
+    join(home, 'Library', 'Application Support', 'Orca', 'claude-profiles'),
+    join(home, '.config', 'Orca', 'claude-profiles'),
+    join(home, 'AppData', 'Roaming', 'Orca', 'claude-profiles')
+  ]
+  const out: string[] = []
+  for (const base of bases) {
+    let entries
+    try {
+      entries = readdirSync(base, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const e of entries) if (e.isDirectory()) out.push(join(base, e.name, 'home'))
+  }
+  return out
+}
+
+/**
+ * Every `projects/` folder a Claude Code transcript can live in: `<home>/.claude/projects` for each
+ * home, plus (local host only) `$CLAUDE_CONFIG_DIR`, Orca's Claude profiles and configured dirs.
+ */
+export function claudeProjectRoots(
+  homes: readonly string[],
+  hostId?: string,
+  opts: ReaderOptions = {}
+): string[] {
+  const roots = homes.map((h) => join(h, '.claude', 'projects'))
+  const local = !hostId || hostId === 'local'
+  if (local) {
+    const configDirs: string[] = []
+    if (process.env.CLAUDE_CONFIG_DIR) configDirs.push(process.env.CLAUDE_CONFIG_DIR)
+    for (const d of opts.claudeConfigDirs ?? []) configDirs.push(expandHome(d))
+    configDirs.push(...orcaClaudeProfileDirs(homedir()))
+    for (const d of configDirs) {
+      roots.push(join(d, 'projects'), join(d, '.claude', 'projects'))
+    }
+  }
+  return [...new Set(roots)]
 }
 
 /** Distro names as they appear in `\\wsl.localhost\<distro>`; rejects path separators and `..`. */
@@ -240,6 +292,54 @@ export function parseClaudeTail(text: string): number | null {
   return null
 }
 
+/** Rough token estimate for text with no token count (≈4 chars per token). */
+function estimateTokens(text: string): number {
+  return Math.max(1, Math.ceil(text.length / 4))
+}
+
+/**
+ * Picks the live context from OpenCode v2 `session_message` rows, newest first. A completed
+ * `compaction` row newer than the last assistant turn means the history was replaced by its
+ * summary, so the context is estimated from the summary until the next assistant turn reports
+ * exact tokens. Rows of other types are skipped.
+ */
+export function pickOpenCodeContext(
+  rows: readonly { type: unknown; data: unknown }[]
+): { contextTokens: number; estimated: boolean } | null {
+  for (const r of rows) {
+    if (typeof r.data !== 'string') continue
+    if (r.type === 'compaction') {
+      let d: Record<string, unknown>
+      try {
+        d = JSON.parse(r.data)
+      } catch {
+        continue
+      }
+      if (d.status !== 'completed') continue
+      const summary = typeof d.summary === 'string' ? d.summary : ''
+      return { contextTokens: estimateTokens(summary), estimated: true }
+    }
+    if (r.type === 'assistant') {
+      const val = parseOpenCodeTokens(r.data)
+      if (val !== null) return { contextTokens: val, estimated: false }
+    }
+  }
+  return null
+}
+
+/** OpenCode v1 compaction: an assistant message flagged `summary: true`; its output is the summary. */
+function parseOpenCodeV1Summary(dataJson: string): number | null {
+  try {
+    const d = JSON.parse(dataJson) as Record<string, unknown>
+    if (d.summary !== true) return null
+    const tokens = d.tokens as Record<string, unknown> | undefined
+    const out = tokens ? num(tokens.output) : 0
+    return out > 0 ? Math.round(out) : null
+  } catch {
+    return null
+  }
+}
+
 export function parseOpenCodeTokens(dataJson: string): number | null {
   let obj: Record<string, unknown>
   try {
@@ -368,7 +468,10 @@ async function openSqliteReadOnly(dbPath: string): Promise<{
   }
 }
 
-async function readOpenCodeContext(sessionId: string, homes: readonly string[]): Promise<number | null> {
+async function readOpenCodeContext(
+  sessionId: string,
+  homes: readonly string[]
+): Promise<{ contextTokens: number; estimated: boolean } | null> {
   for (const home of homes) {
     const db = await openSqliteReadOnly(join(home, '.local', 'share', 'opencode', 'opencode.db'))
     if (!db) continue
@@ -376,15 +479,11 @@ async function readOpenCodeContext(sessionId: string, homes: readonly string[]):
       try {
         const rows = db
           .prepare(
-            "SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY seq DESC, time_created DESC LIMIT 10"
+            "SELECT type, data FROM session_message WHERE session_id = ? AND type IN ('assistant', 'compaction') ORDER BY seq DESC, time_created DESC LIMIT 10"
           )
           .all(sessionId)
-        for (const r of rows) {
-          if (typeof r.data === 'string') {
-            const val = parseOpenCodeTokens(r.data)
-            if (val !== null) return val
-          }
-        }
+        const picked = pickOpenCodeContext(rows)
+        if (picked) return picked
       } catch {
         // v1 database without session_message
       }
@@ -394,8 +493,10 @@ async function readOpenCodeContext(sessionId: string, homes: readonly string[]):
           .all(sessionId)
         for (const r of rows) {
           if (typeof r.data === 'string') {
+            const summary = parseOpenCodeV1Summary(r.data)
+            if (summary !== null) return { contextTokens: summary, estimated: true }
             const val = parseOpenCodeTokens(r.data)
-            if (val !== null) return val
+            if (val !== null) return { contextTokens: val, estimated: false }
           }
         }
       } catch {
@@ -506,7 +607,7 @@ export async function readSessionContextTokens(
     if (kind === 'claude') {
       const file = cachedFind(
         `claude:${hostId ?? 'local'}:${sessionId}`,
-        homes.map((h) => join(h, '.claude', 'projects')),
+        claudeProjectRoots(homes, hostId, opts),
         (name, isDir) => !isDir && name === `${sessionId}.jsonl`,
         2
       )
@@ -516,8 +617,8 @@ export async function readSessionContextTokens(
     }
 
     if (kind === 'opencode' || kind === 'opencode2') {
-      const tokens = await readOpenCodeContext(sessionId, homes)
-      return tokens !== null ? { contextTokens: tokens, source: kind } : null
+      const picked = await readOpenCodeContext(sessionId, homes)
+      return picked ? { ...picked, source: kind } : null
     }
 
     if (kind === 'grok') {
